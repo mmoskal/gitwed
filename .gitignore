@@ -11,4 +11,5 @@ certificates.json
 certificates.json.tmp
 certificates-staging.json
 certificates-staging.json.tmp
+certificates*.json.before-key-migration-*
 counters

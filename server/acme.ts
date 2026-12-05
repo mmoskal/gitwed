@@ -4,6 +4,8 @@ import fs = require("fs")
 import path = require("path")
 import http = require("http")
 import https = require("https")
+import net = require("net")
+import tls = require("tls")
 import winston = require("winston")
 
 import gitfs = require("./gitfs")
@@ -113,7 +115,7 @@ export class CertificateManager {
                     this.state.account = { key: legacy.accountKey, url: legacy.accountUrl }
                     delete legacy.accountKey
                     delete legacy.accountUrl
-                    if (legacy.certPem) {
+                    if (legacy.certPem && allowedCertificate(legacy)) {
                         const info = new crypto.X509Certificate(legacy.certPem)
                         legacy.expiresAt = Date.parse(info.validTo)
                         // Older failure handling could record names absent from the actual cert.
@@ -134,8 +136,30 @@ export class CertificateManager {
         for (const domain of this.domains) {
             if (!this.state.domains[domain]) this.state.domains[domain] = {}
         }
-        for (const domain of Object.keys(this.state.domains)) {
-            const pending = this.state.domains[domain].pendingOrder
+        // ACME accounts and their orders are bound to the original signing key.
+        const account = this.state.account
+        const replaceAccount = !!(account.key || account.url) && !allowedPrivateKey(account.key)
+        if (replaceAccount) {
+            delete account.key
+            delete account.url
+        }
+        let replaced = replaceAccount
+        if (this.state.legacyCertificate && !allowedCertificate(this.state.legacyCertificate)) {
+            delete this.state.legacyCertificate
+            replaced = true
+        }
+        for (const [domain, entry] of Object.entries(this.state.domains)) {
+            if (entry.certificate && !allowedCertificate(entry.certificate)) {
+                delete entry.certificate
+                replaced = true
+            }
+            const pending = entry.pendingOrder
+            if (pending && (!account.key || !allowedPendingKey(pending))) {
+                clearHttpChallenges(pending)
+                delete entry.pendingOrder
+                replaced = true
+                continue
+            }
             if (!pending?.httpChallenges) continue
             if (!this.domains.includes(domain) || pending.order.status !== "pending" ||
                 Date.parse(pending.order.expires) <= Date.now()) {
@@ -144,6 +168,12 @@ export class CertificateManager {
                 // Restore before opening port 80, even when the account is backing off.
                 Object.assign(wellKnowns, pending.httpChallenges)
             }
+        }
+        if (replaced && fs.existsSync(this.statePath)) {
+            // Preserve the original account and orders before the atomic state replacement.
+            const backup = this.statePath + ".before-key-migration-" + crypto.randomUUID()
+            fs.linkSync(this.statePath, backup)
+            winston.warn("Reissuing with supported EC keys. Previous certificate state saved in " + backup)
         }
         this.save()
     }
@@ -335,7 +365,7 @@ export class CertificateManager {
         }
         const account = this.state.account
         if (!account.key) {
-            account.key = (await acme.crypto.createPrivateKey()).toString()
+            account.key = (await acme.crypto.createPrivateEcdsaKey("P-384")).toString()
             this.save()
         }
         if (!this.client) {
@@ -360,7 +390,8 @@ export class CertificateManager {
             const directory = JSON.parse((await requestTextAsync(this.directoryUrl)).body)
             const profiles = directory.meta && directory.meta.profiles
             const profile = profiles && profiles.tlsserver ? "tlsserver" : undefined
-            const [key, csr] = await acme.crypto.createCsr({ altNames: [domain] })
+            const key = await acme.crypto.createPrivateEcdsaKey("P-384")
+            const [, csr] = await acme.crypto.createCsr({ altNames: [domain] }, key)
             const payload: any = { identifiers: [{ type: "dns", value: domain }] }
             if (profile) payload.profile = profile
             // A shared legacy cert cannot be the predecessor of several singleton certs.
@@ -442,6 +473,12 @@ export class CertificateManager {
             throw error
         }
         const cert: string = await this.client.getCertificate(order)
+        if (!allowedCertificate({ certPem: cert, keyPem: pending.keyPem })) {
+            clearHttpChallenges(pending)
+            delete entry.pendingOrder
+            this.save()
+            throw new Error("Issued certificate must match the order's P-384 private key")
+        }
         const info = acme.crypto.readCertificateInfo(cert)
         const duration = info.notAfter.getTime() - info.notBefore.getTime()
         const renewTime = info.notBefore.getTime() + randomTimeBetween(
@@ -619,6 +656,58 @@ async function pollAcmeStatusAsync(client: any, item: any, kind: "order" | "chal
     if (status === "ready" || status === "valid") return item
     const nextPollAt = parseRetryAfter(response.headers?.["retry-after"]) ?? Date.now() + minute
     throw new AcmePendingStatus(item, kind, Math.max(Date.now() + minute, nextPollAt))
+}
+
+/** Account and certificate keys must use P-384, which OpenSSL reports as secp384r1. */
+function isP384(key: crypto.KeyObject) {
+    return key.asymmetricKeyType === "ec" && key.asymmetricKeyDetails?.namedCurve === "secp384r1"
+}
+
+/** Read a usable signing key from saved state, treating missing or unsupported keys as absent. */
+function allowedPrivateKey(pem: string): crypto.KeyObject | undefined {
+    try {
+        const key = crypto.createPrivateKey(pem)
+        return isP384(key) ? key : undefined
+    } catch {
+        return undefined
+    }
+}
+
+/** Resume an order only when its PKCS#10 public key matches its saved EC signing key. */
+function allowedPendingKey(pending: PendingOrder) {
+    const key = allowedPrivateKey(pending.keyPem)
+    if (!key) return false
+    try {
+        const match = /^-----BEGIN CERTIFICATE REQUEST-----([\s\S]*?)-----END CERTIFICATE REQUEST-----\s*$/.exec(pending.csrPem)
+        if (!match) return false
+        const der = Buffer.from(match[1], "base64")
+        const requestInfo = readChildren(readAsn1(der, 0))[0]
+        const spki = readChildren(requestInfo)[2]
+        return crypto.createPublicKey(key).export({ format: "der", type: "spki" })
+            .equals(der.subarray(spki.start, spki.end))
+    } catch {
+        return false
+    }
+}
+
+/** Check the leaf key before installation. OpenSSL checks the key pair when loading legacy PFX. */
+function allowedCertificate(cert: Pick<SavedCert, "cert" | "certPem" | "keyPem">) {
+    try {
+        if (cert.certPem && cert.keyPem) {
+            const key = allowedPrivateKey(cert.keyPem)
+            return !!key && new crypto.X509Certificate(cert.certPem).checkPrivateKey(key)
+        }
+        if (!cert.cert) return false
+        const context = tls.createSecureContext({ pfx: Buffer.from(cert.cert, "base64"), passphrase: "" })
+        const socket = new tls.TLSSocket(new net.Socket(), { secureContext: context, isServer: true })
+        try {
+            return isP384(socket.getX509Certificate().publicKey)
+        } finally {
+            socket.destroy()
+        }
+    } catch {
+        return false
+    }
 }
 
 /** Convert saved PEM or legacy PFX material into Node's TLS server options. */

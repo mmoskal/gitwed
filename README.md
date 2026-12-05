@@ -196,6 +196,10 @@ In standalone production mode, Gitwed maintains one certificate per hostname in
 `authDomain`, `vhosts`, and `vhostRedirs`. `example.com` and `www.example.com` are
 independent names; no aliases are added automatically. All certificates share one
 ACME account and are selected through SNI on the same HTTPS listener.
+Gitwed generates P-384 keys for new ACME accounts and for each certificate order.
+Saved account keys and server certificate keys must also use P-384. The listener
+uses Node's TLS defaults for key exchange, so clients can negotiate groups such
+as P-256 or X25519. Clients must be able to authenticate an ECDSA P-384 certificate.
 
 After restarting to load a configuration change, new names may remain pending
 until their DNS is ready. Before opening a new ACME order, Gitwed fetches a random
@@ -234,9 +238,16 @@ available until validation finishes or the order is abandoned or expires.
 
 The account, certificates, retry deadlines, and email cooldowns are saved
 atomically in `certificates.json` with owner-only permissions. Keep this file
-across deployments. The old `certificate.json` is imported on first startup and
-left untouched; its shared certificate continues serving names until their
-individual replacements are ready. Keep both files during migration.
+across deployments. On startup, Gitwed excludes RSA and unsupported EC keys from
+active state. It registers a new account if the saved account key is ineligible
+and abandons orders tied to the old account. A hostname with only an ineligible
+certificate loses HTTPS until issuance succeeds. HTTP challenge handling and CA
+retry deadlines still apply. Before replacing active state, Gitwed preserves the
+original file beside it with a `.before-key-migration-<uuid>` suffix.
+
+The old `certificate.json` is imported on first startup and kept on disk. A shared
+certificate with an eligible key can serve names until their individual
+replacements are ready.
 
 For testing, `certStaging: true` selects Let's Encrypt's staging API and
 `certificates-staging.json`. It does not import the production account or legacy

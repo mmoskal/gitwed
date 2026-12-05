@@ -3,7 +3,9 @@ import * as os from "os"
 import * as path from "path"
 import * as http from "http"
 import * as https from "https"
-import { EventEmitter } from "events"
+import * as tls from "tls"
+import { AddressInfo } from "net"
+import { EventEmitter, once } from "events"
 import { PassThrough } from "stream"
 import { execFileSync } from "child_process"
 import * as crypto from "crypto"
@@ -21,7 +23,7 @@ jest.mock("acme-client", () => {
     return {
         Client: jest.fn(),
         crypto: {
-            createPrivateKey: jest.fn(),
+            createPrivateEcdsaKey: jest.fn(),
             createCsr: jest.fn(),
             readCertificateInfo: jest.fn(),
         },
@@ -37,6 +39,7 @@ let now: number
 let directory: string
 let fixtureDirectory: string
 let pem: string
+let fixtureCsr: string
 let key: string
 let ca: any
 let sendMail: jest.SpyInstance
@@ -109,12 +112,16 @@ function serveAri(body: any, retryAfter?: string, statusCode = 200) {
 beforeAll(() => {
     fixtureDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "gitwed-cert-fixture-"))
     execFileSync("openssl", [
-        "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384", "-nodes",
         "-keyout", path.join(fixtureDirectory, "key.pem"),
         "-out", path.join(fixtureDirectory, "cert.pem"),
         "-days", "90", "-subj", "/CN=foo.example.test",
         "-addext", "subjectAltName=DNS:foo.example.test,DNS:www.foo.example.test",
+        "-addext", "subjectKeyIdentifier=hash",
+        "-addext", "authorityKeyIdentifier=keyid:always",
     ], { stdio: "ignore" })
+    fixtureCsr = execFileSync("openssl", ["req", "-new", "-key", path.join(fixtureDirectory, "key.pem"),
+        "-subj", "/CN=foo.example.test"], { encoding: "utf8" })
     pem = fs.readFileSync(path.join(fixtureDirectory, "cert.pem"), "utf8")
     key = fs.readFileSync(path.join(fixtureDirectory, "key.pem"), "utf8")
 })
@@ -142,8 +149,8 @@ beforeEach(() => {
         getCertificate: jest.fn().mockResolvedValue(pem),
     }
     acme.Client.mockImplementation(() => ca)
-    acme.crypto.createPrivateKey.mockResolvedValue(Buffer.from("account-key"))
-    acme.crypto.createCsr.mockResolvedValue([Buffer.from(key), Buffer.from("csr")])
+    acme.crypto.createPrivateEcdsaKey.mockResolvedValue(Buffer.from(key))
+    acme.crypto.createCsr.mockResolvedValue([Buffer.from(key), Buffer.from(fixtureCsr)])
     acme.crypto.readCertificateInfo.mockReturnValue({
         notBefore: new Date(issuedAt),
         notAfter: new Date(issuedAt + 45 * day),
@@ -177,12 +184,34 @@ it("issues www and bare names separately using one persisted account and no succ
     expect(install).toHaveBeenCalledTimes(2)
     expect(sendMail).not.toHaveBeenCalled()
     const restored = manager().instance
-    expect(restored.state.account).toEqual({ key: "account-key", url: "https://ca.test/account/1" })
+    expect(restored.state.account).toEqual({ key: key, url: "https://ca.test/account/1" })
     const cert = restored.state.domains["foo.example.test"].certificate
     expect(cert.renewTime).toBeGreaterThanOrEqual(issuedAt + 45 * day * 0.57)
     expect(cert.renewTime).toBeLessThan(issuedAt + 45 * day * 0.63)
     expect(cert.renewTime).toBe(instance.state.domains["foo.example.test"].certificate.renewTime)
     expect(fs.statSync(path.join(directory, "certificates.json")).mode & 0o777).toBe(0o600)
+})
+
+it("generates separate P-384 account and certificate keys and submits the matching CSR", async () => {
+    const library = jest.requireActual("acme-client")
+    acme.crypto.createPrivateEcdsaKey.mockImplementationOnce(library.crypto.createPrivateEcdsaKey)
+    acme.crypto.createPrivateEcdsaKey.mockImplementationOnce(library.crypto.createPrivateEcdsaKey)
+    acme.crypto.createCsr.mockImplementationOnce(library.crypto.createCsr)
+    ca.getCertificate.mockImplementationOnce(() => execFileSync("openssl", ["x509", "-req",
+        "-CA", path.join(fixtureDirectory, "cert.pem"), "-CAkey", path.join(fixtureDirectory, "key.pem"),
+        "-set_serial", "2"], { input: ca.finalizeOrder.mock.calls[0][1], encoding: "utf8", stdio: ["pipe", "pipe", "ignore"] }))
+    await manager().instance.checkAsync()
+
+    expect(ca.finalizeOrder).toHaveBeenCalledTimes(1)
+    const csr = ca.finalizeOrder.mock.calls[0][1]
+    const publicKey = crypto.createPublicKey(execFileSync("openssl", ["req", "-pubkey", "-noout"], { input: csr }))
+    expect(publicKey.asymmetricKeyDetails.namedCurve).toBe("secp384r1")
+    const state = manager().instance.state
+    const accountPublicKey = crypto.createPublicKey(state.account.key)
+    expect(accountPublicKey.asymmetricKeyDetails.namedCurve).toBe("secp384r1")
+    expect(publicKey.equals(accountPublicKey)).toBe(false)
+    const saved = state.domains["foo.example.test"].certificate
+    expect(publicKey.equals(crypto.createPublicKey(saved.keyPem))).toBe(true)
 })
 
 it("keeps probing missing DNS, limits mail across restarts, and issues automatically when DNS arrives", async () => {
@@ -356,13 +385,13 @@ it.each([
 it("saves a generated account key before registration fails and reuses it on retry", async () => {
     ca.createAccount.mockImplementationOnce(async () => {
         const state = JSON.parse(fs.readFileSync(path.join(directory, "certificates.json"), "utf8"))
-        expect(state.account.key).toBe("account-key")
+        expect(state.account.key).toBe(key)
         throw new Error("registration unavailable")
     })
     await manager().instance.checkAsync()
     now += 2 * hour
     await manager().instance.checkAsync()
-    expect(acme.crypto.createPrivateKey).toHaveBeenCalledTimes(1)
+    expect(acme.crypto.createPrivateEcdsaKey).toHaveBeenCalledTimes(2)
     expect(ca.createAccount).toHaveBeenCalledTimes(2)
     expect(ca.createOrder).toHaveBeenCalledTimes(1)
 })
@@ -371,7 +400,7 @@ it("imports the shared certificate and account without claiming it replaces ever
     const legacy = {
         ...savedCertificate(),
         domains: ["foo.example.test", "www.foo.example.test", "missing.example.test"],
-        accountKey: "existing-key",
+        accountKey: key,
         accountUrl: "https://ca.test/existing-account",
     }
     const legacyPath = path.join(directory, "certificate.json")
@@ -382,9 +411,9 @@ it("imports the shared certificate and account without claiming it replaces ever
     expect(instance.state.legacyCertificate.expiresAt).toBe(
         Date.parse(new crypto.X509Certificate(pem).validTo)
     )
-    expect(instance.state.account.key).toBe("existing-key")
+    expect(instance.state.account.key).toBe(key)
     await instance.checkAsync()
-    expect(acme.Client).toHaveBeenCalledWith(expect.objectContaining({ accountKey: "existing-key", accountUrl: "https://ca.test/existing-account" }))
+    expect(acme.Client).toHaveBeenCalledWith(expect.objectContaining({ accountKey: key, accountUrl: "https://ca.test/existing-account" }))
     expect(ca.createAccount).not.toHaveBeenCalled()
     for (const call of ca.createOrder.mock.calls) expect(call[0].replaces).toBeUndefined()
     expect(JSON.parse(fs.readFileSync(legacyPath, "utf8"))).toEqual(legacy)
@@ -396,6 +425,64 @@ it("uses each singleton's own ARI predecessor when renewing", async () => {
     instance.state.domains["foo.example.test"].certificate = cert
     await instance.checkAsync()
     expect(ca.createOrder).toHaveBeenCalledWith(expect.objectContaining({ replaces: "authority.serial" }))
+})
+
+it.each(["RSA", "P-256", "P-384", "P-521"])("applies the key policy to saved %s material on startup", async algorithm => {
+    const keyFile = path.join(directory, "old.key")
+    const certFile = path.join(directory, "old.pem")
+    const keyArgs = algorithm === "RSA" ? ["rsa:2048"] : ["ec", "-pkeyopt", "ec_paramgen_curve:" + algorithm]
+    execFileSync("openssl", ["req", "-x509", "-newkey", ...keyArgs, "-nodes", "-subj", "/CN=foo.example.test",
+        "-keyout", keyFile, "-out", certFile], { stdio: "ignore" })
+    const oldKey = fs.readFileSync(keyFile, "utf8")
+    const cert = { ...savedCertificate(), keyPem: oldKey, certPem: fs.readFileSync(certFile, "utf8") }
+    const pfx = execFileSync("openssl", ["pkcs12", "-export", "-inkey", keyFile, "-in", certFile, "-passout", "pass:"])
+    const instance = manager().instance
+    instance.state.legacyCertificate = { ...savedCertificate(), certPem: undefined, keyPem: undefined, cert: pfx.toString("base64") }
+    instance.state.account = { key: oldKey, url: "https://ca.test/old-account" }
+    const domain = "foo.example.test"
+    const entry = instance.state.domains[domain]
+    entry.certificate = cert
+    // Even a strong order key cannot resume an order bound to a replaced account.
+    entry.pendingOrder = { order: { status: "ready" }, keyPem: key, csrPem: fixtureCsr }
+    instance.save()
+    const restored = manager().instance
+    const loaded = restored.state.domains[domain]
+    if (algorithm === "P-384") {
+        expect(restored.state.account).toEqual(instance.state.account)
+        expect(loaded).toEqual(entry)
+        expect(restored.state.legacyCertificate).toEqual(instance.state.legacyCertificate)
+    } else {
+        expect(restored.state.account).toEqual({})
+        expect(loaded.certificate).toBeUndefined()
+        expect(loaded.pendingOrder).toBeUndefined()
+        expect(restored.state.legacyCertificate).toBeUndefined()
+        const backup = fs.readdirSync(directory).find(name => name.includes(".before-key-migration-"))
+        expect(JSON.parse(fs.readFileSync(path.join(directory, backup), "utf8")).account.key).toBe(oldKey)
+        await restored.checkAsync()
+        expect(ca.createAccount).toHaveBeenCalledTimes(1)
+        expect(ca.createOrder).toHaveBeenCalledTimes(1)
+        expect(ca.getOrder).not.toHaveBeenCalled()
+        expect(loaded.certificate.keyPem).toBe(key)
+    }
+})
+
+it("rejects a mismatched saved CSR and a mismatched certificate from the CA", async () => {
+    const instance = manager().instance
+    instance.state.account = { key, url: "https://ca.test/account/1" }
+    const domain = "foo.example.test"
+    const otherKey = crypto.generateKeyPairSync("ec", { namedCurve: "P-384" }).privateKey
+        .export({ type: "pkcs8", format: "pem" }).toString()
+    instance.state.domains[domain].pendingOrder = { order: { status: "ready" }, keyPem: otherKey, csrPem: fixtureCsr }
+    instance.save()
+    const restored = manager()
+    const entry = restored.instance.state.domains[domain]
+    expect(entry.pendingOrder).toBeUndefined()
+    acme.crypto.createPrivateEcdsaKey.mockResolvedValueOnce(Buffer.from(otherKey))
+    await restored.instance.checkAsync()
+    expect(entry.lastError).toContain("Issued certificate must match")
+    expect(entry.certificate).toBeUndefined()
+    expect(entry.pendingOrder).toBeUndefined()
+    expect(restored.install).not.toHaveBeenCalled()
 })
 
 it("keeps serving the previous certificate when renewal fails", async () => {
@@ -495,7 +582,7 @@ it.each(["download", "finalize-processing", "finalize-ready"])(
             const state = JSON.parse(fs.readFileSync(path.join(directory, "certificates.json"), "utf8"))
             expect(state.domains["foo.example.test"].pendingOrder).toEqual({
                 order: { status: "ready", url: "https://ca.test/order/1" },
-                keyPem: key, csrPem: "csr", profile: "tlsserver",
+                keyPem: key, csrPem: fixtureCsr, profile: "tlsserver",
             })
             if (failure.startsWith("finalize")) throw new Error("finalize response lost")
             return finalize(...args)
@@ -518,7 +605,7 @@ it.each(["download", "finalize-processing", "finalize-ready"])(
         expect(ca.getOrder).toHaveBeenCalledWith(expect.objectContaining({ url: "https://ca.test/order/1" }))
         expect(ca.finalizeOrder).toHaveBeenCalledTimes(failure === "finalize-ready" ? 2 : 1)
         for (const call of ca.finalizeOrder.mock.calls)
-            expect(call[1]).toEqual(Buffer.from("csr"))
+            expect(call[1]).toEqual(Buffer.from(fixtureCsr))
         expect(restored.install).toHaveBeenCalledWith("foo.example.test", expect.objectContaining({ keyPem: key }))
         expect(manager().instance.state.domains["foo.example.test"].pendingOrder).toBeUndefined()
     }
@@ -899,10 +986,11 @@ it.each(["invalid", "expired", "missing", "ready", "processing", "valid", "inval
     "removes saved challenge responses when resuming an order with %s validation", async status => {
         const token = "cleanup-" + status
         const { instance } = manager()
+        instance.state.account = { key, url: "https://ca.test/account/1" }
         const entry = instance.state.domains["foo.example.test"]
         entry.pendingOrder = {
             order: { status: "pending", url: "https://ca.test/order/1", expires: new Date(now + day).toISOString() },
-            keyPem: key, csrPem: "csr", httpChallenges: { ["acme-challenge/" + token]: "cleanup-authorization" },
+            keyPem: key, csrPem: fixtureCsr, httpChallenges: { ["acme-challenge/" + token]: "cleanup-authorization" },
         }
         instance.save()
         const restored = manager().instance
@@ -937,10 +1025,11 @@ it.each(["invalid", "expired", "missing", "ready", "processing", "valid", "inval
 it.each(["expired", "removed"])("does not restore %s challenges while issuance is paused", async reason => {
     const token = "unneeded-" + reason
     const { instance } = manager(["www.foo.example.test"])
+    instance.state.account = { key, url: "https://ca.test/account/1" }
     const entry = instance.state.domains["www.foo.example.test"]
     entry.pendingOrder = {
         order: { status: "pending", url: "https://ca.test/order/1", expires: new Date(now + hour).toISOString() },
-        keyPem: key, csrPem: "csr", httpChallenges: { ["acme-challenge/" + token]: "unused-authorization" },
+        keyPem: key, csrPem: fixtureCsr, httpChallenges: { ["acme-challenge/" + token]: "unused-authorization" },
     }
     instance.state.account.nextAttemptAt = now + 3 * day
     instance.save()
@@ -1113,7 +1202,7 @@ it("times out a hung probe instead of blocking other certificates indefinitely",
 it("refuses corrupt saved state instead of creating a new account", () => {
     fs.writeFileSync(path.join(directory, "certificates.json"), "broken json")
     expect(() => manager()).toThrow()
-    expect(acme.crypto.createPrivateKey).not.toHaveBeenCalled()
+    expect(acme.crypto.createPrivateEcdsaKey).not.toHaveBeenCalled()
 })
 
 it("keeps staging accounts and certificates separate from production state", async () => {
@@ -1143,12 +1232,58 @@ it("keeps pending hosts on the legacy SNI certificate when the default certifica
         fs.writeFileSync("certificate.json", JSON.stringify({ ...savedCertificate(), domains: ["foo.example.test", "www.foo.example.test"] }))
         await setupCertsAndListen({} as any, { jwtSecret: "unused", authDomain: "https://foo.example.test", vhosts: { "www.foo.example.test": "" } })
         expect(check).not.toHaveBeenCalled()
-        expect(server.addContext).toHaveBeenCalledWith("www.foo.example.test", { cert: pem, key })
+        expect(server.addContext).toHaveBeenCalledWith("www.foo.example.test", expect.objectContaining({ cert: pem, key }))
         start()
-        expect(server.setSecureContext).toHaveBeenCalledWith({ key: "new-key", cert: "new-cert" })
+        expect(server.setSecureContext).toHaveBeenCalledWith(expect.objectContaining({ key: "new-key", cert: "new-cert" }))
         expect(server.addContext.mock.calls.filter((call: any[]) => call[0] === "www.foo.example.test")).toHaveLength(1)
     } finally {
         server.emit("close")
         process.chdir(originalDirectory)
     }
 })
+
+it("serves a P-384 certificate to clients offering RSA and smaller key exchange groups", async () => {
+    const originalDirectory = process.cwd()
+    const create = https.createServer
+    let server: https.Server
+    jest.spyOn(https, "createServer").mockImplementation((options: https.ServerOptions) => {
+        server = create(options)
+        const listen = server.listen.bind(server)
+        jest.spyOn(server, "listen").mockImplementationOnce(() => listen(0, "127.0.0.1"))
+        return server
+    })
+    jest.spyOn(http, "createServer").mockReturnValue({ listen: jest.fn() } as any)
+    try {
+        process.chdir(directory)
+        fs.writeFileSync("certificate.json", JSON.stringify(savedCertificate()))
+        await setupCertsAndListen({} as any, { jwtSecret: "unused", authDomain: "https://foo.example.test" })
+        if (!server.listening) await once(server, "listening")
+        const port = (server.address() as AddressInfo).port
+        for (const version of ["TLSv1.2", "TLSv1.3"] as const) {
+            for (const group of ["P-256", "X25519"]) {
+                // TLS 1.2 also checks the leaf certificate's curve against the client's group list.
+                const groups = version === "TLSv1.2" ? group + ":P-384" : group
+                const negotiated = await connectTls(port, version, groups, "rsa_pss_rsae_sha256:ecdsa_secp384r1_sha384")
+                expect(negotiated).toMatch(group === "P-256" ? /^(prime256v1|secp256r1|P-256)$/i : /^X25519$/i)
+            }
+            await expect(connectTls(port, version, "P-384", "rsa_pss_rsae_sha384")).rejects.toThrow()
+        }
+    } finally {
+        if (server?.listening) await new Promise<void>(resolve => server.close(() => resolve()))
+        process.chdir(originalDirectory)
+    }
+})
+
+/** Report the actual key exchange group for a client with the specified TLS capabilities. */
+async function connectTls(port: number, version: tls.SecureVersion, group: string, sigalgs: string) {
+    const socket = tls.connect({ host: "127.0.0.1", servername: "foo.example.test", port, ca: pem,
+        minVersion: version, maxVersion: version, ecdhCurve: group, sigalgs })
+    try {
+        await once(socket, "secureConnect")
+        return (socket.getEphemeralKeyInfo() as tls.EphemeralKeyInfo).name
+    } catch (error) {
+        throw new Error([version, group, sigalgs, error.message].join(" "))
+    } finally {
+        socket.destroy()
+    }
+}
